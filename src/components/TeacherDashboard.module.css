@@ -321,6 +321,10 @@
   border: 1px solid var(--border);
   border-radius: 16px;
   padding: 20px;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: inherit;
   cursor: pointer;
   display: flex;
   flex-direction: column;
@@ -335,6 +339,16 @@
   border-color: var(--red);
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.05);
   transform: translateY(-2px);
+}
+
+.lessonCard:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+.lessonCardBody {
+  display: block;
+  width: 100%;
 }
 
 .cardTopRow {
@@ -371,6 +385,7 @@
 }
 
 .cardTitle {
+  display: block;
   font-size: 18px;
   font-weight: 700;
   color: var(--navy);
@@ -439,24 +454,43 @@
 }
 
 .tableHeaderCell {
-  padding: 14px 16px;
+  padding: 0;
   font-size: 11px;
   font-weight: 700;
   color: #4b5563;
   text-transform: uppercase;
   letter-spacing: 0.5px;
+}
+
+.sortHeaderButton {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 14px 16px;
+  background: none;
+  border: none;
+  font: inherit;
+  color: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  text-align: left;
   cursor: pointer;
   user-select: none;
   transition: background 0.15s ease;
 }
 
-.tableHeaderCell:hover {
+.sortHeaderButton:hover {
   background: #fef3c7;
+}
+
+.sortHeaderButton:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: -2px;
 }
 
 .tableBodyRow {
   border-bottom: 1px solid #f3f4f6;
-  cursor: pointer;
   transition: background 0.12s ease;
 }
 
@@ -466,6 +500,31 @@
 
 .tableCell {
   padding: 14px 16px;
+}
+
+.studentRowButton {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  padding: 0;
+  background: none;
+  border: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.studentRowButton:hover .studentNameText,
+.studentRowButton:focus-visible .studentNameText {
+  color: var(--red);
+  text-decoration: underline;
+}
+
+.studentRowButton:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 4px;
+  border-radius: 4px;
 }
 
 .studentNameText {
@@ -512,6 +571,10 @@
   z-index: 100;
 }
 
+.modalOverlay:focus {
+  outline: none;
+}
+
 .modalCard {
   background: white;
   border: 1px solid var(--border);
@@ -520,11 +583,20 @@
   width: 100%;
   padding: 24px;
   box-shadow: 0 20px 40px rgba(0, 0, 0, 0.15);
+
+  box-sizing: border-box;
+  max-height: calc(
+    100vh - 32px
+  ); /* fallback; overlay has 16px padding top and bottom */
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .modalCardLarge {
   max-width: 650px;
-  max-height: 85vh;
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
   display: flex;
   flex-direction: column;
 }

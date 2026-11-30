@@ -89,6 +89,7 @@ interface StudentLessonRow {
   latest_score: number | null;
   best_score: number | null;
   attempt_count: number;
+  has_completed: boolean;
 }
 
 /**
@@ -96,7 +97,7 @@ interface StudentLessonRow {
  * - Teacher profile info
  * - Assigned classes
  * - Most recent lesson overview with completion metrics
- * - Lessons authored by this teacher (chronological order)
+ * - Lessons authored by this teacher or published and assigned to one of their classes (newest first)
  * - Students enrolled in teacher's classes with completion progress
  */
 export async function getTeacherDashboardData(
@@ -154,6 +155,15 @@ export async function getTeacherDashboardData(
            SELECT l.id, l.title, l.week_number
            FROM lessons l
            WHERE l.creator_id = $1
+              OR (
+                l.status = 'PUBLISHED'
+                AND EXISTS (
+                  SELECT 1
+                  FROM class_lessons cl
+                  JOIN classes c ON c.id = cl.class_id
+                  WHERE cl.lesson_id = l.id AND c.teacher_id = $1
+                )
+              )
            ORDER BY l.created_at DESC
            LIMIT 1
          ),
@@ -161,6 +171,7 @@ export async function getTeacherDashboardData(
            SELECT DISTINCT u.id AS student_id, ll.id AS lesson_id
            FROM latest_lesson ll
            JOIN class_lessons cl ON cl.lesson_id = ll.id
+           JOIN classes tc ON tc.id = cl.class_id AND tc.teacher_id = $1
            JOIN users u ON u.student_class_id = cl.class_id AND u.role = 'STUDENT' AND u.account_status = 'ACTIVE'
          ),
          completed_attempts AS (
@@ -183,7 +194,7 @@ export async function getTeacherDashboardData(
         [teacherId],
       ),
 
-      // Query C: All lessons authored by this teacher (new to old)
+      // Query C: Lessons authored by this teacher or assigned to their classes (new to old)
       db.query<LessonRow>(
         `SELECT 
            l.id,
@@ -199,20 +210,25 @@ export async function getTeacherDashboardData(
              '[]'
            ) AS assigned_classes,
            (
-             SELECT COUNT(DISTINCT la.student_id)::int 
-             FROM lesson_attempts la 
+             SELECT COUNT(DISTINCT la.student_id)::int
+             FROM lesson_attempts la
+             JOIN users u ON u.id = la.student_id AND u.role = 'STUDENT' AND u.account_status = 'ACTIVE'
+             JOIN class_lessons cl ON cl.lesson_id = la.lesson_id AND cl.class_id = u.student_class_id
+             JOIN classes tc ON tc.id = cl.class_id AND tc.teacher_id = $1
              WHERE la.lesson_id = l.id AND la.status = 'COMPLETED'
            ) AS completion_count,
            (
              SELECT COUNT(DISTINCT u.id)::int
              FROM class_lessons cl
+             JOIN classes tc ON tc.id = cl.class_id AND tc.teacher_id = $1
              JOIN users u ON u.student_class_id = cl.class_id AND u.role = 'STUDENT' AND u.account_status = 'ACTIVE'
              WHERE cl.lesson_id = l.id
            ) AS total_assigned
          FROM lessons l
          LEFT JOIN class_lessons cl ON cl.lesson_id = l.id
-         LEFT JOIN classes c ON c.id = cl.class_id
+         LEFT JOIN classes c ON c.id = cl.class_id AND c.teacher_id = $1
          WHERE l.creator_id = $1
+            OR (l.status = 'PUBLISHED' AND c.id IS NOT NULL)
          GROUP BY l.id
          ORDER BY l.created_at DESC`,
         [teacherId],
@@ -393,18 +409,22 @@ export async function getStudentAnalytics(
        (SELECT MAX(la.score_percent)::int FROM lesson_attempts la 
         WHERE la.student_id = $1 AND la.lesson_id = l.id) AS best_score,
        (SELECT COUNT(la.id)::int FROM lesson_attempts la 
-        WHERE la.student_id = $1 AND la.lesson_id = l.id) AS attempt_count
+        WHERE la.student_id = $1 AND la.lesson_id = l.id) AS attempt_count,
+       EXISTS (SELECT 1 FROM lesson_attempts la
+        WHERE la.student_id = $1 AND la.lesson_id = l.id
+          AND la.status = 'COMPLETED') AS has_completed
      FROM class_lessons cl
      JOIN lessons l ON l.id = cl.lesson_id AND l.status = 'PUBLISHED'
      JOIN users u ON u.student_class_id = cl.class_id
+     JOIN classes c ON c.id = u.student_class_id AND c.teacher_id = $2
      WHERE u.id = $1
      ORDER BY l.week_number ASC`,
-    [studentId],
+    [studentId, teacherId],
   );
 
-  const completedCount = lessonsRes.rows.filter(
-    (r) => r.status === "COMPLETED",
-  ).length;
+  // A lesson counts as completed if any attempt was completed, even when the
+  // latest attempt (e.g. a retake) is still IN_PROGRESS.
+  const completedCount = lessonsRes.rows.filter((r) => r.has_completed).length;
   const percentCompleted =
     lessonsRes.rows.length > 0
       ? Math.round((completedCount / lessonsRes.rows.length) * 100)

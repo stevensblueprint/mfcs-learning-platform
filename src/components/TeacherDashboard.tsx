@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { getSessionSnapshot, parseSession } from "@/lib/mockAuth";
 import type {
@@ -14,6 +14,97 @@ import styles from "./TeacherDashboard.module.css";
 type Tab = "lessons" | "students";
 type StudentSortField = "name" | "class" | "progress" | "latest";
 type SortDirection = "asc" | "desc";
+
+const STUDENT_SORT_COLUMNS: { field: StudentSortField; label: string }[] = [
+  { field: "name", label: "Student Name" },
+  { field: "class", label: "Class" },
+  { field: "progress", label: "% Lessons Completed" },
+  { field: "latest", label: "Latest Lesson Completed" },
+];
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(
+    container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+  ).filter(
+    (el) =>
+      !el.hasAttribute("disabled") &&
+      el.getAttribute("aria-hidden") !== "true" &&
+      (el.offsetParent !== null || getComputedStyle(el).position === "fixed"),
+  );
+}
+
+/** Moves focus into an open dialog, traps Tab navigation, closes on Escape, and restores focus on close. */
+function useDialogFocus(isOpen: boolean, onClose: () => void) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    const previousActive =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+
+    const focusable = getFocusableElements(dialog);
+    if (focusable.length > 0) {
+      focusable[0].focus();
+    } else {
+      dialog.focus();
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+
+      if (event.key !== "Tab") return;
+
+      const currentFocusable = getFocusableElements(dialog);
+      if (currentFocusable.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+
+      const first = currentFocusable[0];
+      const last = currentFocusable[currentFocusable.length - 1];
+      const active = document.activeElement;
+
+      if (event.shiftKey) {
+        if (!dialog.contains(active) || active === first || active === dialog) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!dialog.contains(active) || active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      if (previousActive && previousActive.isConnected) {
+        previousActive.focus();
+      }
+    };
+  }, [isOpen]);
+
+  return dialogRef;
+}
 
 export default function TeacherDashboard() {
   const [data, setData] = useState<TeacherDashboardData | null>(null);
@@ -44,6 +135,15 @@ export default function TeacherDashboard() {
     useState<StudentAnalyticsDetail | null>(null);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [analyticsError, setAnalyticsError] = useState<string | null>(null);
+  const analyticsRequestIdRef = useRef(0);
+  const analyticsAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      analyticsRequestIdRef.current += 1;
+      analyticsAbortRef.current?.abort();
+    };
+  }, []);
 
   // Fetch dashboard data
   useEffect(() => {
@@ -90,6 +190,11 @@ export default function TeacherDashboard() {
   const handleOpenStudentAnalytics = async (
     student: TeacherDashboardStudent,
   ) => {
+    const requestId = ++analyticsRequestIdRef.current;
+    analyticsAbortRef.current?.abort();
+    const controller = new AbortController();
+    analyticsAbortRef.current = controller;
+
     setSelectedStudent(student);
     setAnalyticsLoading(true);
     setAnalyticsError(null);
@@ -104,6 +209,7 @@ export default function TeacherDashboard() {
 
       const res = await fetch(`/api/teacher/students/${student.id}`, {
         headers,
+        signal: controller.signal,
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
@@ -112,15 +218,43 @@ export default function TeacherDashboard() {
         );
       }
       const json: StudentAnalyticsDetail = await res.json();
+      if (analyticsRequestIdRef.current !== requestId) return;
+
       setAnalyticsDetail(json);
     } catch (err) {
+      if (
+        analyticsRequestIdRef.current !== requestId ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       setAnalyticsError(
         err instanceof Error ? err.message : "Could not load student progress.",
       );
     } finally {
-      setAnalyticsLoading(false);
+      if (analyticsRequestIdRef.current === requestId) {
+        setAnalyticsLoading(false);
+      }
     }
   };
+
+  const handleCloseStudentAnalytics = () => {
+    analyticsRequestIdRef.current += 1;
+    analyticsAbortRef.current?.abort();
+    analyticsAbortRef.current = null;
+    setSelectedStudent(null);
+    setAnalyticsLoading(false);
+    setAnalyticsError(null);
+    setAnalyticsDetail(null);
+  };
+
+  const lessonDialogRef = useDialogFocus(Boolean(selectedLesson), () =>
+    setSelectedLesson(null),
+  );
+  const studentDialogRef = useDialogFocus(
+    Boolean(selectedStudent),
+    handleCloseStudentAnalytics,
+  );
 
   // Filtered lessons
   const allLessons = data?.lessons ?? [];
@@ -356,13 +490,14 @@ export default function TeacherDashboard() {
           {filteredLessons.length > 0 ? (
             <div className={styles.lessonsGrid}>
               {filteredLessons.map((lesson) => (
-                <div
+                <button
                   key={lesson.id}
+                  type="button"
                   onClick={() => setSelectedLesson(lesson)}
                   className={styles.lessonCard}
                 >
-                  <div>
-                    <div className={styles.cardTopRow}>
+                  <span className={styles.lessonCardBody}>
+                    <span className={styles.cardTopRow}>
                       <span className={styles.cardWeek}>
                         Week {lesson.weekNumber}
                       </span>
@@ -375,13 +510,13 @@ export default function TeacherDashboard() {
                       >
                         {lesson.status}
                       </span>
-                    </div>
+                    </span>
 
-                    <h3 className={styles.cardTitle}>
+                    <span className={styles.cardTitle}>
                       {lesson.title || "Untitled Lesson"}
-                    </h3>
+                    </span>
 
-                    <div className={styles.classTagsContainer}>
+                    <span className={styles.classTagsContainer}>
                       {lesson.assignedClasses.length > 0 ? (
                         lesson.assignedClasses.map((c) => (
                           <span key={c.id} className={styles.classTag}>
@@ -393,16 +528,16 @@ export default function TeacherDashboard() {
                           No classes assigned
                         </span>
                       )}
-                    </div>
-                  </div>
+                    </span>
+                  </span>
 
-                  <div className={styles.cardFooter}>
+                  <span className={styles.cardFooter}>
                     <span>Completions:</span>
                     <span className={styles.cardFooterBold}>
                       {lesson.completionCount} / {lesson.totalAssigned} students
                     </span>
-                  </div>
-                </div>
+                  </span>
+                </button>
               ))}
             </div>
           ) : (
@@ -462,70 +597,54 @@ export default function TeacherDashboard() {
               <table className={styles.studentsTable}>
                 <thead>
                   <tr className={styles.tableHeadRow}>
-                    <th
-                      scope="col"
-                      onClick={() => toggleStudentSort("name")}
-                      className={styles.tableHeaderCell}
-                    >
-                      Student Name{" "}
-                      {studentSortField === "name"
-                        ? studentSortDir === "asc"
-                          ? "▲"
-                          : "▼"
-                        : ""}
-                    </th>
-                    <th
-                      scope="col"
-                      onClick={() => toggleStudentSort("class")}
-                      className={styles.tableHeaderCell}
-                    >
-                      Class{" "}
-                      {studentSortField === "class"
-                        ? studentSortDir === "asc"
-                          ? "▲"
-                          : "▼"
-                        : ""}
-                    </th>
-                    <th
-                      scope="col"
-                      onClick={() => toggleStudentSort("progress")}
-                      className={styles.tableHeaderCell}
-                    >
-                      % Lessons Completed{" "}
-                      {studentSortField === "progress"
-                        ? studentSortDir === "asc"
-                          ? "▲"
-                          : "▼"
-                        : ""}
-                    </th>
-                    <th
-                      scope="col"
-                      onClick={() => toggleStudentSort("latest")}
-                      className={styles.tableHeaderCell}
-                    >
-                      Latest Lesson Completed{" "}
-                      {studentSortField === "latest"
-                        ? studentSortDir === "asc"
-                          ? "▲"
-                          : "▼"
-                        : ""}
-                    </th>
+                    {STUDENT_SORT_COLUMNS.map(({ field, label }) => {
+                      const isSorted = studentSortField === field;
+                      return (
+                        <th
+                          key={field}
+                          scope="col"
+                          aria-sort={
+                            isSorted
+                              ? studentSortDir === "asc"
+                                ? "ascending"
+                                : "descending"
+                              : "none"
+                          }
+                          className={styles.tableHeaderCell}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => toggleStudentSort(field)}
+                            className={styles.sortHeaderButton}
+                          >
+                            <span>{label}</span>
+                            {isSorted && (
+                              <span aria-hidden="true">
+                                {studentSortDir === "asc" ? "▲" : "▼"}
+                              </span>
+                            )}
+                          </button>
+                        </th>
+                      );
+                    })}
                   </tr>
                 </thead>
                 <tbody>
                   {filteredStudents.map((student) => (
-                    <tr
-                      key={student.id}
-                      onClick={() => handleOpenStudentAnalytics(student)}
-                      className={styles.tableBodyRow}
-                    >
+                    <tr key={student.id} className={styles.tableBodyRow}>
                       <td className={styles.tableCell}>
-                        <div className={styles.studentNameText}>
-                          {student.displayName}
-                        </div>
-                        <div className={styles.studentEmailText}>
-                          {student.email}
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenStudentAnalytics(student)}
+                          className={styles.studentRowButton}
+                        >
+                          <span className={styles.studentNameText}>
+                            {student.displayName}
+                          </span>
+                          <span className={styles.studentEmailText}>
+                            {student.email}
+                          </span>
+                        </button>
                       </td>
                       <td className={styles.tableCell}>
                         <span className={styles.classTag}>
@@ -590,14 +709,21 @@ export default function TeacherDashboard() {
 
       {/* 7.1 Teacher/Admin Lesson Card Pop-up */}
       {selectedLesson && (
-        <div role="dialog" aria-modal="true" className={styles.modalOverlay}>
+        <div
+          ref={lessonDialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="lesson-modal-title"
+          tabIndex={-1}
+          className={styles.modalOverlay}
+        >
           <div className={styles.modalCard}>
             <div className={styles.modalHeader}>
               <div>
                 <span className={styles.cardWeek}>
                   Week {selectedLesson.weekNumber}
                 </span>
-                <h3 className={styles.modalTitle}>
+                <h3 id="lesson-modal-title" className={styles.modalTitle}>
                   {selectedLesson.title || "Untitled Lesson"}
                 </h3>
               </div>
@@ -668,12 +794,22 @@ export default function TeacherDashboard() {
 
       {/* 7.2 Teacher/Admin Analytics Pop-up */}
       {selectedStudent && (
-        <div role="dialog" aria-modal="true" className={styles.modalOverlay}>
+        <div
+          ref={studentDialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="student-analytics-modal-title"
+          tabIndex={-1}
+          className={styles.modalOverlay}
+        >
           <div className={`${styles.modalCard} ${styles.modalCardLarge}`}>
             {/* Header */}
             <div className={styles.modalHeader}>
               <div>
-                <h3 className={styles.modalTitle}>
+                <h3
+                  id="student-analytics-modal-title"
+                  className={styles.modalTitle}
+                >
                   {selectedStudent.displayName}
                 </h3>
                 <div
@@ -857,7 +993,7 @@ export default function TeacherDashboard() {
               }}
             >
               <button
-                onClick={() => setSelectedStudent(null)}
+                onClick={handleCloseStudentAnalytics}
                 className={styles.secondaryActionBtn}
               >
                 Close

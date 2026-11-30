@@ -12,13 +12,20 @@ export interface SessionUser {
 
 /**
  * Resolves the authenticated user from the incoming request or session.
- * In production, this verifies Cognito/Clerk/JWT cookies or authorization tokens.
+ * In production, this must verify Cognito/Clerk/JWT cookies or authorization tokens
+ * (currently returns null to fail closed until real auth is wired in).
  * In development/test, it can read headers (e.g., `x-user-id`, `x-user-email`)
  * or fall back to the default demo teacher.
  */
 export async function getSessionUser(
   request?: Request,
 ): Promise<SessionUser | null> {
+  // Never derive identity from unverified request headers in production.
+  // Fail closed until real session/token verification is integrated.
+  if (process.env.NODE_ENV === "production") {
+    return null;
+  }
+
   const headerUserId = request?.headers.get("x-user-id");
   const headerEmail = request?.headers.get("x-user-email");
 
@@ -83,38 +90,34 @@ export async function getSessionUser(
   }
 
   // Development/demo fallback mode: default demo teacher (ID 1)
-  if (process.env.NODE_ENV !== "production") {
-    try {
-      const db = getDb();
-      const res = await db.query(
-        `SELECT id, display_name, email, role, account_status
-         FROM users
-         WHERE role = 'TEACHER' AND account_status = 'ACTIVE'
-         ORDER BY id ASC
-         LIMIT 1`,
-      );
-      if (res.rows[0]) {
-        return {
-          id: res.rows[0].id,
-          displayName: res.rows[0].display_name,
-          email: res.rows[0].email,
-          role: res.rows[0].role,
-          accountStatus: res.rows[0].account_status,
-        };
-      }
-    } catch {
-      // DB might be offline in development without docker
+  try {
+    const db = getDb();
+    const res = await db.query(
+      `SELECT id, display_name, email, role, account_status
+       FROM users
+       WHERE role = 'TEACHER' AND account_status = 'ACTIVE'
+       ORDER BY id ASC
+       LIMIT 1`,
+    );
+    if (res.rows[0]) {
+      return {
+        id: res.rows[0].id,
+        displayName: res.rows[0].display_name,
+        email: res.rows[0].email,
+        role: res.rows[0].role,
+        accountStatus: res.rows[0].account_status,
+      };
     }
-
-    // In development mode, if no teacher exists in DB or DB is offline, fall back to demo teacher
-    return {
-      id: 1,
-      displayName: "Tina Teacher",
-      email: "teacher@mfcs.test",
-      role: "TEACHER",
-      accountStatus: "ACTIVE",
-    };
+  } catch {
+    // DB might be offline in development without docker
   }
 
-  return null;
+  // In development mode, if no teacher exists in DB or DB is offline, fall back to demo teacher
+  return {
+    id: 1,
+    displayName: "Tina Teacher",
+    email: "teacher@mfcs.test",
+    role: "TEACHER",
+    accountStatus: "ACTIVE",
+  };
 }

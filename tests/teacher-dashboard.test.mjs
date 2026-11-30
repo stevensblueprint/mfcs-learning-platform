@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import {
   getTeacherDashboardData,
@@ -262,8 +262,59 @@ test("student analytics returns lesson progress and attempts for authorized stud
   assert.equal(analytics.lessons[1].status, "NOT_STARTED");
 });
 
-import { GET as getTeacherDashboardRoute } from "../src/app/api/teacher/dashboard/route.ts";
-import { GET as getStudentAnalyticsRoute } from "../src/app/api/teacher/students/[id]/route.ts";
+// --- Route tests -----------------------------------------------------------
+// Route auth resolves the session through getSessionUser() in
+// src/lib/server/auth.ts, which queries the real database and has fallbacks
+// (demo teacher, header-trusting catch block) that make results depend on
+// DATABASE_URL and DB contents. Stub "@/lib/db" so these tests are
+// deterministic. Requires: node --experimental-test-module-mocks
+const sessionUsers = new Map([
+  [
+    1,
+    {
+      id: 1,
+      display_name: "Tina Teacher",
+      email: "teacher@mfcs.test",
+      role: "TEACHER",
+      account_status: "ACTIVE",
+    },
+  ],
+  [
+    99,
+    {
+      id: 99,
+      display_name: "Sneaky Student",
+      email: "student@mfcs.test",
+      role: "STUDENT",
+      account_status: "ACTIVE",
+    },
+  ],
+]);
+
+const routeDb = {
+  calls: 0,
+  async query(sql, params) {
+    routeDb.calls += 1;
+    if (sql.includes("WHERE id = $1 AND account_status = 'ACTIVE'")) {
+      const row = sessionUsers.get(params[0]);
+      return { rows: row ? [row] : [] };
+    }
+    return { rows: [] };
+  },
+};
+
+mock.module("@/lib/db", {
+  namedExports: { getDb: () => routeDb },
+});
+
+// Import routes only after the mock is registered so that auth.ts picks up
+// the stubbed getDb().
+const { GET: getTeacherDashboardRoute } = await import(
+  "../src/app/api/teacher/dashboard/route.ts"
+);
+const { GET: getStudentAnalyticsRoute } = await import(
+  "../src/app/api/teacher/students/[id]/route.ts"
+);
 
 test("GET /api/teacher/dashboard returns 403 when called by student", async () => {
   const request = new Request("http://localhost/api/teacher/dashboard", {
@@ -293,4 +344,38 @@ test("GET /api/teacher/students/[id] rejects invalid student ID with 400", async
   assert.equal(response.status, 400);
   const data = await response.json();
   assert.match(data.error, /Invalid student ID parameter/);
+});
+
+test("teacher routes reject header-based auth and return 401 in production", async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = "production";
+  routeDb.calls = 0;
+
+  try {
+    const headers = {
+      "x-user-id": "1",
+      "x-user-email": "teacher@mfcs.test",
+      "x-user-role": "TEACHER",
+    };
+
+    const dashboardRes = await getTeacherDashboardRoute(
+      new Request("http://localhost/api/teacher/dashboard", { headers }),
+    );
+    assert.equal(dashboardRes.status, 401);
+
+    const analyticsRes = await getStudentAnalyticsRoute(
+      new Request("http://localhost/api/teacher/students/2", { headers }),
+      { params: Promise.resolve({ id: "2" }) },
+    );
+    assert.equal(analyticsRes.status, 401);
+
+    // Identity must never be derived from headers or the database in production.
+    assert.equal(routeDb.calls, 0);
+  } finally {
+    if (prevNodeEnv === undefined) {
+      delete process.env.NODE_ENV;
+    } else {
+      process.env.NODE_ENV = prevNodeEnv;
+    }
+  }
 });
