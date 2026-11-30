@@ -68,6 +68,25 @@ async function ensureCompletedAttempt(
   );
 }
 
+// Stable identity for a seed class: (teacher_id, name)
+async function ensureClass(
+  db: PoolClient,
+  teacherId: number,
+  name: string,
+): Promise<number> {
+  const existing = await db.query(
+    `SELECT id FROM classes WHERE teacher_id = $1 AND name = $2 ORDER BY id LIMIT 1`,
+    [teacherId, name],
+  );
+  if (existing.rows.length > 0) return existing.rows[0].id;
+
+  const created = await db.query(
+    `INSERT INTO classes (name, teacher_id) VALUES ($1, $2) RETURNING id`,
+    [name, teacherId],
+  );
+  return created.rows[0].id;
+}
+
 async function seed() {
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString) {
@@ -91,6 +110,25 @@ async function seed() {
     `);
     const teacherId = teacherRes.rows[0].id;
     console.log(`Teacher ready with id: ${teacherId}`);
+
+    // 1b. Second teacher and an admin, used to verify cross-teacher isolation
+    //     and that admin-authored lessons show up for the teachers they're assigned to.
+    const otherTeacherRes = await db.query(`
+      INSERT INTO users (auth_provider_id, display_name, username, email, role, account_status)
+      VALUES ('demo_teacher_2', 'Omar Other', 'omar_other', 'other.teacher@mfcs.test', 'TEACHER', 'ACTIVE')
+      ON CONFLICT (email) DO UPDATE SET role = 'TEACHER', account_status = 'ACTIVE'
+      RETURNING id;
+    `);
+    const otherTeacherId = otherTeacherRes.rows[0].id;
+
+    const adminRes = await db.query(`
+      INSERT INTO users (auth_provider_id, display_name, username, email, role, account_status)
+      VALUES ('demo_admin_1', 'Ada Admin', 'ada_admin', 'admin@mfcs.test', 'ADMIN', 'ACTIVE')
+      ON CONFLICT (email) DO UPDATE SET role = 'ADMIN', account_status = 'ACTIVE'
+      RETURNING id;
+    `);
+    const adminId = adminRes.rows[0].id;
+    console.log(`Other teacher id: ${otherTeacherId}, admin id: ${adminId}`);
 
     // 2. Classes
     let class1Id: number;
@@ -138,6 +176,17 @@ async function seed() {
     const s2 = await upsertStudent("demo_student_2", "Sam Student", "sam_student", "student@mfcs.test", class1Id);
     await upsertStudent("demo_student_3", "Bob Chen", "bob_chen", "bob@mfcs.test", class2Id);
 
+    // Other teacher's class and student: must never be visible to Tina Teacher.
+    const otherClassId = await ensureClass(db, otherTeacherId, "Intermediate A");
+    const otherStudent = await upsertStudent(
+      "demo_student_4",
+      "Dana Diaz",
+      "dana_diaz",
+      "dana@mfcs.test",
+      otherClassId,
+    );
+    console.log(`Other teacher's class ready: ID ${otherClassId}`);
+
     // 4. Lessons (reused by stable identity)
     const foodId = await ensureLesson(db, teacherId, {
       title: "Food Vocabulary",
@@ -158,6 +207,29 @@ async function seed() {
       instructions: "Upcoming draft lesson for Week 8",
     });
 
+    // Admin-authored published lesson assigned to BOTH teachers' classes.
+    // Should appear on both dashboards, with counts scoped to each teacher's students.
+    const sharedId = await ensureLesson(db, adminId, {
+      title: "Greetings and Introductions",
+      weekNumber: 5,
+      status: "PUBLISHED",
+      instructions: "Practice common greetings and introducing yourself",
+    });
+    // Admin-authored DRAFT assigned to Tina's class: should NOT appear for her.
+    const adminDraftId = await ensureLesson(db, adminId, {
+      title: "Admin Draft: Numbers",
+      weekNumber: 9,
+      status: "DRAFT",
+      instructions: "Unpublished admin draft",
+    });
+    // Other teacher's own lesson: should NOT appear for Tina.
+    const otherLessonId = await ensureLesson(db, otherTeacherId, {
+      title: "Travel Phrases",
+      weekNumber: 7,
+      status: "PUBLISHED",
+      instructions: "Useful phrases for travelling",
+    });
+
     // 5. Class assignments (ON CONFLICT now works because lesson IDs are stable)
     await db.query(
       `INSERT INTO class_lessons (class_id, lesson_id)
@@ -166,9 +238,21 @@ async function seed() {
       [class1Id, foodId, class2Id, familyId],
     );
 
+    await db.query(
+      `INSERT INTO class_lessons (class_id, lesson_id)
+       VALUES ($1, $3), ($2, $3), ($1, $4), ($2, $5)
+       ON CONFLICT DO NOTHING`,
+      [class1Id, otherClassId, sharedId, adminDraftId, otherLessonId],
+    );
+
     // 6. Completed attempts (guarded, with started_at < completed_at)
     await ensureCompletedAttempt(db, s1.rows[0].id, foodId, { percent: 95, correct: 19, total: 20 }, 1);
     await ensureCompletedAttempt(db, s2.rows[0].id, foodId, { percent: 80, correct: 16, total: 20 }, 2);
+
+    // Dana (other teacher's student) completed the shared lesson and her own lesson.
+    // Tina's counts for the shared lesson must exclude Dana.
+    await ensureCompletedAttempt(db, otherStudent.rows[0].id, sharedId, { percent: 90, correct: 18, total: 20 }, 3);
+    await ensureCompletedAttempt(db, otherStudent.rows[0].id, otherLessonId, { percent: 85, correct: 17, total: 20 }, 1);
 
     await db.query("COMMIT");
     console.log("Database seeded successfully!");
