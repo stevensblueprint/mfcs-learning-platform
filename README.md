@@ -80,7 +80,9 @@ draft owned by the person who copied it. Assign classes before publishing the co
 Lesson authoring uses the normalized PostgreSQL tables described in
 [the database schema](docs/database.md). The browser-local prototype records remain
 in `mfcs.database.v2` on the browsers where they were created. Existing prototype
-records can be imported as drafts from the lesson library.
+records can be imported as drafts from the lesson library. Retrying an import
+returns the draft already created for that account. If another editor changes
+a lesson before you save, your edits stay open so you can copy them before reloading.
 
 ### Provision an account
 

@@ -55,6 +55,7 @@ export type Lesson = {
   status: "DRAFT" | "PUBLISHED";
   created_at: string;
   updated_at: string;
+  revision?: number;
 };
 export const blankLesson = (): Lesson => {
   const now = new Date().toISOString();

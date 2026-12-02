@@ -1,8 +1,5 @@
 "use client";
-import {
-  browserLessons,
-  markBrowserLessonImported,
-} from "@/lib/browser-lessons";
+import { browserLessons } from "@/lib/browser-lessons";
 import { lessonRepository } from "@/lib/lesson-api-client";
 import Image from "next/image";
 import Alert from "./ui/Alert";
@@ -17,7 +14,13 @@ import { blankLesson, orderedLesson, type Lesson } from "@/lib/lessons";
 import type { SchoolClass } from "@/lib/classes";
 
 const tabs = ["Lesson details", "Vocabulary", "Questions"];
-export default function LessonWorkspace({ student }: { student: boolean }) {
+export default function LessonWorkspace({
+  student,
+  teacherId,
+}: {
+  student: boolean;
+  teacherId?: number;
+}) {
   const [classes, setClasses] = useState<SchoolClass[]>([]);
   const [importCount, setImportCount] = useState(0);
   const [importing, setImporting] = useState(false);
@@ -38,18 +41,21 @@ export default function LessonWorkspace({ student }: { student: boolean }) {
   const [saving, setSaving] = useState(false);
   const latest = useRef<Lesson | null>(null);
   const saved = useRef("");
+  const savedRevision = useRef<number | undefined>(undefined);
+  const importedIds = useRef(new Set<number>());
   const queue = useRef<Promise<boolean | void>>(Promise.resolve());
   const pendingSaves = useRef(0);
   const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     lessonRepository
       .list()
-      .then(({ lessons, classes }) => {
+      .then(({ lessons, classes, importedBrowserLessonIds }) => {
         setLessons(lessons);
         setClasses(classes);
         if (!student) {
           try {
-            setImportCount(browserLessons().length);
+            importedIds.current = new Set(importedBrowserLessonIds);
+            setImportCount(browserLessons(importedIds.current).length);
           } catch {
             setErrors(["Browser lessons could not be read for import."]);
           }
@@ -64,11 +70,14 @@ export default function LessonWorkspace({ student }: { student: boolean }) {
     setImporting(true);
     setErrors([]);
     try {
-      const previous = browserLessons();
+      const previous = browserLessons(importedIds.current);
       for (const [index, draft] of previous.entries()) {
-        const created = await lessonRepository.create(draft);
-        setLessons((all) => [created, ...all]);
-        markBrowserLessonImported(draft.id);
+        const created = await lessonRepository.importBrowserLesson(draft);
+        setLessons((all) => [
+          created,
+          ...all.filter(({ id }) => id !== created.id),
+        ]);
+        importedIds.current.add(draft.id);
         setImportCount(previous.length - index - 1);
       }
     } catch (error) {
@@ -91,7 +100,7 @@ export default function LessonWorkspace({ student }: { student: boolean }) {
     setMessage("Unsaved changes");
     setErrors([]);
   }
-  function save(value: Lesson) {
+  function save(value: Lesson, preserveErrors = false) {
     const normalized = orderedLesson(value);
     pendingSaves.current += 1;
     setSaving(true);
@@ -99,7 +108,12 @@ export default function LessonWorkspace({ student }: { student: boolean }) {
       .catch(() => {})
       .then(async () => {
         try {
-          const result = await lessonRepository.save(normalized);
+          // Only use revisions returned for writes made by this editor.
+          const result = await lessonRepository.save({
+            ...normalized,
+            revision: savedRevision.current,
+          });
+          savedRevision.current = result.revision;
           saved.current = JSON.stringify(value);
           setLessons((all) => [
             result,
@@ -114,9 +128,11 @@ export default function LessonWorkspace({ student }: { student: boolean }) {
           );
           return true;
         } catch (e) {
-          setErrors([
-            e instanceof Error ? e.message : "Save failed. Try again.",
-          ]);
+          const error =
+            e instanceof Error ? e.message : "Save failed. Try again.";
+          setErrors((previous) =>
+            preserveErrors ? [...new Set([...previous, error])] : [error],
+          );
           setMessage("Unable to save");
           return false;
         } finally {
@@ -144,6 +160,7 @@ export default function LessonWorkspace({ student }: { student: boolean }) {
   }, []);
   function open(value: Lesson) {
     saved.current = JSON.stringify(value);
+    savedRevision.current = value.revision;
     latest.current = value;
     setLesson(value);
     setTab(0);
@@ -199,7 +216,25 @@ export default function LessonWorkspace({ student }: { student: boolean }) {
     if (!lesson) return;
     if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
     const value: Lesson = { ...lesson, status: "PUBLISHED" };
-    if (!(await save(value))) return;
+    if (!(await save(value))) {
+      if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+      const draft = latest.current;
+      if (
+        draft?.id === lesson.id &&
+        draft.status === "DRAFT" &&
+        JSON.stringify(draft) !== saved.current
+      ) {
+        autosaveTimer.current = setTimeout(() => {
+          if (
+            latest.current === draft &&
+            JSON.stringify(draft) !== saved.current
+          ) {
+            void save(draft, true);
+          }
+        }, 1200);
+      }
+      return;
+    }
     if (latest.current === lesson) {
       setMessage("Lesson published");
       setLesson(null);
@@ -216,10 +251,18 @@ export default function LessonWorkspace({ student }: { student: boolean }) {
     {
       search,
       status: filter,
-      classId: classFilter,
-      sort,
+      classId: student ? "all" : classFilter,
+      sort: student && sort === "class" ? "newest" : sort,
     },
     classes,
+  );
+  const savedClassIds =
+    lessons.find(({ id }) => id === lesson?.id)?.classIds ?? [];
+  const assignableClasses = classes.filter(
+    ({ id, teacher_id }) =>
+      teacherId === undefined ||
+      teacherId === teacher_id ||
+      savedClassIds.includes(id),
   );
   return (
     <main className={styles.workspace}>
@@ -306,25 +349,27 @@ export default function LessonWorkspace({ student }: { student: boolean }) {
                   <option value="newest">Created: newest first</option>
                   <option value="oldest">Created: oldest first</option>
                   <option value="alphabetical">Title: A–Z</option>
-                  <option value="class">Class: A–Z</option>
+                  {!student && <option value="class">Class: A–Z</option>}
                   <option value="week">Week number</option>
                 </select>
               </label>
-              <label>
-                Assigned class
-                <select
-                  value={classFilter}
-                  onChange={(e) => setClassFilter(e.target.value)}
-                >
-                  <option value="all">All classes</option>
-                  <option value="unassigned">Unassigned</option>
-                  {classes.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              {!student && (
+                <label>
+                  Assigned class
+                  <select
+                    value={classFilter}
+                    onChange={(e) => setClassFilter(e.target.value)}
+                  >
+                    <option value="all">All classes</option>
+                    <option value="unassigned">Unassigned</option>
+                    {classes.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               <button
                 onClick={() => {
                   setSort("newest");
@@ -397,9 +442,11 @@ export default function LessonWorkspace({ student }: { student: boolean }) {
                               setLessons((all) =>
                                 all.filter((item) => item.id !== l.id),
                               );
-                            } catch {
+                            } catch (error) {
                               setErrors([
-                                "Could not delete lesson. Please try again.",
+                                error instanceof Error
+                                  ? error.message
+                                  : "Could not delete lesson. Please try again.",
                               ]);
                             }
                           }}
@@ -469,8 +516,12 @@ export default function LessonWorkspace({ student }: { student: boolean }) {
                   setLessons((all) => all.filter((l) => l.id !== lesson.id));
                   setLesson(null);
                   latest.current = null;
-                } catch {
-                  setErrors(["Could not delete lesson. Please try again."]);
+                } catch (error) {
+                  setErrors([
+                    error instanceof Error
+                      ? error.message
+                      : "Could not delete lesson. Please try again.",
+                  ]);
                 }
               }}
             >
@@ -568,7 +619,7 @@ export default function LessonWorkspace({ student }: { student: boolean }) {
                       Choose the classes that will receive this lesson.
                     </p>
                     <div className="class-options">
-                      {classes.map((c) => (
+                      {assignableClasses.map((c) => (
                         <label
                           className={
                             "class-option " +
@@ -589,6 +640,9 @@ export default function LessonWorkspace({ student }: { student: boolean }) {
                           />
                           <span>
                             <strong>{c.name}</strong>
+                            {teacherId !== undefined &&
+                              c.teacher_id !== teacherId &&
+                              " (existing assignment)"}
                           </span>
                         </label>
                       ))}

@@ -129,3 +129,7 @@ erDiagram
 The lesson editor stores optional `editor_key` values on vocabulary concepts and
 questions. These keys are unique within a lesson and let autosaves keep database
 IDs stable through reordering. Database foreign keys use the integer primary keys.
+
+Lessons use a revision number to detect stale updates when multiple people edit
+the same lesson. Browser lesson imports are recorded by user and source lesson ID
+in the same transaction as the new draft.

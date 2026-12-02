@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import {
   getSessionSnapshot,
   logout,
@@ -21,6 +21,8 @@ const navigation = [
 export default function Header() {
   const pathname = usePathname();
   const router = useRouter();
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState(false);
   const session = useSyncExternalStore(
     subscribeToSession,
     getSessionSnapshot,
@@ -63,13 +65,25 @@ export default function Header() {
         {session && (
           <button
             className={styles.logoutButton}
+            disabled={loggingOut}
             onClick={async () => {
-              await logout();
-              router.replace("/login");
+              setLoggingOut(true);
+              setLogoutError(false);
+              try {
+                await logout();
+                router.replace("/login");
+              } catch {
+                setLogoutError(true);
+              } finally {
+                setLoggingOut(false);
+              }
             }}
           >
             Log out
           </button>
+        )}
+        {session && logoutError && (
+          <span role="alert">Could not log out. Please try again.</span>
         )}
       </nav>
     </header>

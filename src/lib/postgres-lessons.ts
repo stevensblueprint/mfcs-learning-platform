@@ -63,18 +63,39 @@ export async function listLessons(account: Account) {
         })),
       })),
       classes: [],
+      importedBrowserLessonIds: [],
     };
   }
-  return { lessons: rows, classes: await availableClasses(getDb(), account) };
+  const [classes, imports] = await Promise.all([
+    availableClasses(
+      getDb(),
+      account,
+      rows.flatMap((lesson) => lesson.classIds),
+    ),
+    getDb().query<{ source_lesson_id: string }>(
+      "SELECT source_lesson_id FROM browser_lesson_imports WHERE user_id = $1",
+      [account.id],
+    ),
+  ]);
+  return {
+    lessons: rows,
+    classes,
+    importedBrowserLessonIds: imports.rows.map(({ source_lesson_id }) =>
+      Number(source_lesson_id),
+    ),
+  };
 }
 
 async function availableClasses(
   db: Pick<PoolClient, "query">,
   account: Account,
+  existingClassIds: number[] = [],
 ) {
   const { rows } = await db.query<SchoolClass>(
-    "SELECT id, name, teacher_id FROM classes WHERE $1 = 'ADMIN' OR teacher_id = $2 ORDER BY name, id",
-    [account.role, account.id],
+    `SELECT id, name, teacher_id FROM classes
+     WHERE $1 = 'ADMIN' OR teacher_id = $2 OR id = ANY($3::integer[])
+     ORDER BY name, id`,
+    [account.role, account.id, existingClassIds],
   );
   return rows;
 }
@@ -118,8 +139,10 @@ function checkStaff(account: Account) {
 }
 
 async function lockLesson(db: PoolClient, account: Account, id: number) {
-  const { rows } = await db.query<Pick<Lesson, "creator_id" | "status">>(
-    "SELECT creator_id, status FROM lessons WHERE id = $1 FOR UPDATE",
+  const { rows } = await db.query<
+    Pick<Lesson, "creator_id" | "status" | "revision">
+  >(
+    "SELECT creator_id, status, revision FROM lessons WHERE id = $1 FOR UPDATE",
     [id],
   );
   const lesson = rows[0];
@@ -279,7 +302,7 @@ async function persist(db: PoolClient, lesson: Lesson, id?: number) {
     id = row.id;
   } else {
     await db.query(
-      "UPDATE lessons SET title = $1, week_number = $2, status = $3, student_instructions = $4 WHERE id = $5",
+      "UPDATE lessons SET title = $1, week_number = $2, status = $3, student_instructions = $4, revision = revision + 1 WHERE id = $5",
       [...values, id],
     );
   }
@@ -287,35 +310,99 @@ async function persist(db: PoolClient, lesson: Lesson, id?: number) {
   return readLesson(db, id);
 }
 
+async function validateAndPersist(
+  db: PoolClient,
+  account: Account,
+  input: Lesson,
+  id?: number,
+) {
+  const previous = id === undefined ? null : await lockLesson(db, account, id);
+  if (previous && input.revision !== previous.revision) {
+    throw new LessonError(
+      409,
+      "This lesson changed since you opened it. Copy your unsaved edits before reloading.",
+    );
+  }
+  const existingClasses =
+    id === undefined
+      ? []
+      : (
+          await db.query<{ class_id: number }>(
+            "SELECT class_id FROM class_lessons WHERE lesson_id = $1",
+            [id],
+          )
+        ).rows.map(({ class_id }) => class_id);
+  const status = previous?.status === "PUBLISHED" ? "PUBLISHED" : input.status;
+  const lesson: Lesson = {
+    ...input,
+    status,
+    creator_id: previous?.creator_id ?? account.id,
+  };
+  const issues = validateLesson(
+    lesson,
+    status === "PUBLISHED",
+    account,
+    await availableClasses(db, account, existingClasses),
+  );
+  if (
+    new Set(lesson.vocabulary.map(({ id }) => id)).size !==
+      lesson.vocabulary.length ||
+    new Set(lesson.questions.map(({ id }) => id)).size !==
+      lesson.questions.length
+  ) {
+    issues.push(
+      "Vocabulary and question IDs must be unique within the lesson.",
+    );
+  }
+  if (issues.length) throw new LessonError(422, issues.join(" "));
+  return persist(db, lesson, id);
+}
+
 export function saveLesson(account: Account, input: Lesson, id?: number) {
   checkStaff(account);
+  return transaction((db) => validateAndPersist(db, account, input, id));
+}
+
+export function importBrowserLesson(account: Account, input: Lesson) {
+  checkStaff(account);
   return transaction(async (db) => {
-    const previous =
-      id === undefined ? null : await lockLesson(db, account, id);
-    const status =
-      previous?.status === "PUBLISHED" ? "PUBLISHED" : input.status;
-    const lesson: Lesson = {
-      ...input,
-      status,
-      creator_id: previous?.creator_id ?? account.id,
-    };
-    const issues = validateLesson(
-      lesson,
-      status === "PUBLISHED",
-      account,
-      await availableClasses(db, account),
+    const key = [account.id, input.id];
+    const claim = await db.query(
+      `INSERT INTO browser_lesson_imports (user_id, source_lesson_id)
+       VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+      key,
     );
-    if (
-      new Set(lesson.vocabulary.map(({ id }) => id)).size !==
-        lesson.vocabulary.length ||
-      new Set(lesson.questions.map(({ id }) => id)).size !==
-        lesson.questions.length
-    )
-      issues.push(
-        "Vocabulary and question IDs must be unique within the lesson.",
+    if (!claim.rowCount) {
+      const result = await db.query<{ lesson_id: number | null }>(
+        `SELECT lesson_id FROM browser_lesson_imports
+         WHERE user_id = $1 AND source_lesson_id = $2`,
+        key,
       );
-    if (issues.length) throw new LessonError(422, issues.join(" "));
-    return persist(db, lesson, id);
+      const id = result.rows[0]?.lesson_id;
+      if (id == null)
+        throw new LessonError(
+          409,
+          "This browser lesson was already imported and its draft was deleted.",
+        );
+      const lesson = await readLesson(db, id);
+      if (!lesson)
+        throw new LessonError(
+          409,
+          "This browser lesson was already imported and its draft was deleted.",
+        );
+      return lesson;
+    }
+    const lesson = await validateAndPersist(db, account, {
+      ...input,
+      status: "DRAFT",
+      classIds: [],
+    });
+    await db.query(
+      `UPDATE browser_lesson_imports SET lesson_id = $3
+       WHERE user_id = $1 AND source_lesson_id = $2`,
+      [...key, lesson.id],
+    );
+    return lesson;
   });
 }
 

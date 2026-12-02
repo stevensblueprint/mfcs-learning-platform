@@ -42,5 +42,6 @@ export async function login(username: string, password: string) {
 
 export async function logout() {
   const response = await fetch("/api/session", { method: "DELETE" });
-  if (response.ok) setSession(null);
+  if (!response.ok) throw new Error("Could not log out. Please try again.");
+  setSession(null);
 }
