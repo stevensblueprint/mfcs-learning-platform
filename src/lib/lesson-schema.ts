@@ -78,5 +78,7 @@ const check = object({
   questions: array(question),
   created_at: date,
   updated_at: date,
+  revision: (value) =>
+    value === undefined || (id(value) && Number(value) <= 2_147_483_647),
 });
 export const isLesson = (value: unknown): value is Lesson => check(value);

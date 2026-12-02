@@ -12,12 +12,14 @@
     "db:down": "docker compose down",
     "db:migration:create": "node-pg-migrate create --migration-file-language sql --envPath .env.local",
     "db:migrate": "node-pg-migrate up --envPath .env.local",
+    "db:migrate:deploy": "node-pg-migrate up",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "tsx --test tests/*.test.mjs"
   },
   "dependencies": {
     "next": "16.4.6",
+    "node-pg-migrate": "^9.0.0",
     "pg": "^8.23.1",
     "react": "19.2.8",
     "react-dom": "19.2.8",
@@ -32,7 +34,6 @@
     "dotenv": "^18.0.9",
     "eslint": "^9",
     "eslint-config-next": "16.4.6",
-    "node-pg-migrate": "^9.0.0",
     "prettier": "^3.9.10",
     "tailwindcss": "^4",
     "tsx": "^4.23.15",

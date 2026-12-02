@@ -30,7 +30,7 @@ Next.js application built with React, TypeScript, and Tailwind CSS.
    npm run dev
    ```
 
-6. Open http://localhost:3000 or the address in the terminal.
+6. Provision a local account using the instructions below, then open http://localhost:3000.
 
 ## Database Changes
 
@@ -69,96 +69,65 @@ npm run build
 npm start
 ```
 
-## Lesson workspace demo
+## Lesson workspace
 
-The public home page is `/`. Sign in at `/login` with username `admin` and password
-`admin`, then continue to `/lessons` to create lessons, edit metadata and instructions,
-assign classes, reorder vocabulary and questions, and preview the student view.
-The lessons route uses the browser-local mock session and redirects logged-out visitors to login. Changes autosave after
-1.2 seconds; Save draft saves immediately. Publish validates required content.
+Teachers manage their own lessons and assign them to their own classes. Admins can
+manage any lesson and assign it to any class. Students see published lessons
+assigned to their class. Staff can preview an unsaved edit without recording
+progress. Duplicating a lesson copies its vocabulary and questions into a fresh
+draft owned by the person who copied it. Assign classes before publishing the copy.
 
-`src/lib/lessons.ts` exposes the `LessonRepository` interface. The demo implementation
-stores records in browser localStorage and calls `/api/lessons/validate` before writing.
-Storage is specific to the browser and origin, and clearing browser data removes lessons.
-The endpoint validates the lesson structure and checks class IDs against a mock teacher's
-two permitted classes (a third belongs to another teacher). This is not real authentication or production authorization.
-Replace the adapter with authenticated API persistence and derive permitted classes from
-the server session before production use.
+Lesson authoring uses the normalized PostgreSQL tables described in
+[the database schema](docs/database.md). The browser-local prototype records remain
+in `mfcs.database.v2` on the browsers where they were created. Existing prototype
+records can be imported as drafts from the lesson library. Retrying an import
+returns the draft already created for that account. If another editor changes
+a lesson before you save, your edits stay open so you can copy them before reloading.
 
-The Figma file contains home, login, and support concepts, so the lesson interface extends
-those concepts rather than reproducing a supplied lesson editor. Shared brand assets live in `public/brand`; dragon, cloud, and other artwork lives
-in `public/illustrations`, and UI icons live in `public/icons`. The design's Cherry Bomb One and
-Inclusive Sans fonts are loaded via Next.js font optimization.
+### Provision an account
 
-Run the persistence and validation tests with Node 22+:
+Until a school identity provider is connected, sign-in accepts provisioned
+accounts. Add a row to `users` with the appropriate role. Give students a
+`student_class_id` to see assigned lessons. For example, the following SQL creates
+a teacher and one class on an empty database.
 
-```sh
-npm test
+```sql
+WITH teacher AS (
+  INSERT INTO users (auth_provider_id, display_name, username, email, role)
+  VALUES ('manual:teacher', 'Demo Teacher', 'teacher', 'teacher@mfcs.test', 'TEACHER')
+  RETURNING id
+)
+INSERT INTO classes (name, teacher_id) SELECT 'Beginner A', id FROM teacher;
 ```
 
-## Mock schema and document precedence
+Generate a session secret with `openssl rand -hex 32`. Generate a password hash
+for each provisioned username. In Bash or Zsh, the following prompts for the
+password without displaying it.
 
-`docs/database.md` is authoritative over `docs/design_doc.pdf`. Lesson records use
-integer IDs, `week_number`, creator and creation/update timestamps, `DRAFT`/`PUBLISHED`,
-and student instructions. Description and level fields from the initial prototype are
-not persisted because the database schema does not define them.
+```sh
+read -rs mfcs_password
+printf '%s' "$mfcs_password" | node -e 'const {randomBytes,scryptSync}=require("node:crypto");const salt=randomBytes(16).toString("hex");const password=require("node:fs").readFileSync(0);console.log(salt+":"+scryptSync(password,salt,32).toString("hex"))'
+unset mfcs_password
+```
 
-`src/lib/classes.ts` defines teacher ownership and role-based class selection.
-`src/lib/lessons.ts` defines authoring types and validation.
-`src/lib/mock-database.ts` implements the repository with normalized localStorage tables
-for lessons, class assignments, concepts, expressions, pronunciations, example sentences,
-and questions. Nested authoring objects are hydrated from those tables. Deleting a lesson
-removes its dependent rows; removing a concept clears question references in the editor.
-Mandarin uses Pinyin, Cantonese uses Jyutping, and traditional Chinese is required.
-Questions use RECOGNITION, PRONUNCIATION, or WRITING with an optional concept link.
+Set `MFCS_SESSION_SECRET` to the generated secret and
+`MFCS_ACCOUNT_PASSWORD_HASHES` to a JSON object keyed by username, such as
+`{"teacher":"salt:hash"}`, using the generated values. For local development, put
+these in `.env.local`. Password recovery still uses the existing demo screen.
 
-The demo stores data under `mfcs.database.v2`. The earlier prototype's
-`mfcs.lessons.v1` key is left untouched and is not imported into this schema.
-No real user records, student attempts, S3 uploads, audio recording, stroke capture, or
-scoring are implemented. The authoring preview shows content without recording progress.
+## Deploy to Railway
 
-The lesson library defaults to creation time (newest first). Sort & filter also supports
-oldest first, title A–Z, class A–Z, week number, and assigned/unassigned class filters.
-These run against browser data and combine with search and Draft/Published tabs.
+1. Add a [PostgreSQL service](https://docs.railway.com/databases/postgresql) and a
+   GitHub service for this repository in the same Railway environment.
+2. Set the app's `DATABASE_URL` to `${{Postgres.DATABASE_URL}}`. Use the actual
+   database service name in the reference. Add the account and session variables
+   described above to the app service.
+3. Configure `npm run build` as the build command, `npm run db:migrate:deploy` as
+   the [pre-deploy command](https://docs.railway.com/deployments/pre-deploy-command),
+   and `npm start` as the start command. Set the healthcheck path to
+   `/api/health/db` and generate an HTTPS domain for browser access.
+4. Provision account and class rows after the migrations complete. Use the
+   generated HTTPS URL to sign in and verify that a teacher can publish to a
+   class and a student in that class can open the lesson.
 
-Run `npm run format` to normalize the codebase, and `npm run format:check` to verify it.
-
-## Reviewing the home and login branch
-
-Run `npm ci` and `npm run dev`, then open `http://localhost:3000`.
-The home page uses the Amaro Figma artwork, and login accepts only `admin` / `admin`.
-After login, the success dialog continues to the lessons dashboard. The Lessons navigation
-link appears while signed in, and Log out clears the mock session. `/dashboard` redirects
-to `/lessons`. Password recovery accepts `admin` or `admin@mfcs.test`; its confirmation
-is a UI mock and does not send email or change passwords.
-
-To show the two basic lesson samples, set `NEXT_PUBLIC_MFCS_DEMO_DATA=true` in your
-`.env.local` and restart the development server. This flag is included in `.env.example`.
-The samples are **Hello 你好** (published) and **Number One 一** (draft), each with
-one vocabulary concept and one question. `src/lib/demo-lessons.ts` contains the fixtures.
-
-Seeding runs once per browser. It replaces the five earlier large demo lessons and removes
-their dependent mock rows, while preserving lessons you created yourself. Edits and deletions
-to the new samples persist. Set the flag to `false` to disable future seeding; existing browser
-data remains. The sample data does not require PostgreSQL.
-
-## Repository organization
-
-- Keep App Router entry points named `page.tsx`; folders define the URL. Named
-  React components can sit behind those entry points when there is a useful boundary.
-- `src/app/globals.css` owns the shared palette, typography defaults, radius tokens,
-  resets, and accessibility utilities. Use those variables in feature styles.
-- Colocate custom styles with their owner: `BrandLogo.module.css` beside
-  `BrandLogo.tsx`, or `login.module.css` beside the login page. Lesson styling is
-  scoped by `LessonWorkspace.module.css` to the workspace and its nested editors.
-- `src/components/ui` owns reusable dialogs, confirmations, alerts, field errors,
-  and empty states. Use `FeedbackDialog` for result messages, `ConfirmButton` for
-  destructive actions, and `Dialog` for custom modal content. Native dialog behavior
-  handles focus containment and Escape; confirmations disable actions while pending.
-- `src/components/auth` owns the shared login/recovery shell and its styles.
-  Pages keep their own form state, validation, and navigation behavior.
-- Organize `public` by purpose: `brand`, `icons`, and `illustrations` (clouds,
-  dragons, bubbles, and mail). Keep distinct artwork variants; reuse identical assets.
-- `src/lib/lessons.ts` owns lesson types, factories, and validation. Import the mock
-  `lessonRepository` directly from `src/lib/mock-database.ts` where persistence is
-  needed; domain code must not import a storage adapter.
+Run the authoring validation tests with Node 22+ using `npm test`.

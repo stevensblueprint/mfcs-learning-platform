@@ -1,5 +1,6 @@
 "use client";
-import { lessonRepository } from "@/lib/mock-database";
+import { browserLessons } from "@/lib/browser-lessons";
+import { lessonRepository } from "@/lib/lesson-api-client";
 import Image from "next/image";
 import Alert from "./ui/Alert";
 import Dialog from "./ui/Dialog";
@@ -9,15 +10,22 @@ import styles from "./LessonWorkspace.module.css";
 import { VocabularyEditor, QuestionEditor } from "./LessonContentEditors";
 import { selectLessons, type LessonSort } from "@/lib/lesson-display";
 import { useEffect, useRef, useState } from "react";
-import {
-  blankLesson,
-  classes,
-  validateLesson,
-  orderedLesson,
-  type Lesson,
-} from "@/lib/lessons";
+import { blankLesson, orderedLesson, type Lesson } from "@/lib/lessons";
+import type { SchoolClass } from "@/lib/classes";
+
 const tabs = ["Lesson details", "Vocabulary", "Questions"];
-export default function LessonWorkspace() {
+export default function LessonWorkspace({
+  student,
+  teacherId,
+}: {
+  student: boolean;
+  teacherId?: number;
+}) {
+  const [classes, setClasses] = useState<SchoolClass[]>([]);
+  const [importCount, setImportCount] = useState(0);
+  const [importing, setImporting] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [duplicating, setDuplicating] = useState<number | null>(null);
   const [lessons, setLessons] = useState<Lesson[]>([]);
   const [lesson, setLesson] = useState<Lesson | null>(null);
   const [tab, setTab] = useState(0);
@@ -28,25 +36,60 @@ export default function LessonWorkspace() {
   const [search, setSearch] = useState("");
   const [message, setMessage] = useState("");
   const [errors, setErrors] = useState<string[]>([]);
-  const [preview, setPreview] = useState(false);
+  const [preview, setPreview] = useState<Lesson | null>(null);
   const [ready, setReady] = useState(false);
   const [saving, setSaving] = useState(false);
   const latest = useRef<Lesson | null>(null);
   const saved = useRef("");
-  const queue = useRef(Promise.resolve());
+  const savedRevision = useRef<number | undefined>(undefined);
+  const importedIds = useRef(new Set<number>());
+  const queue = useRef<Promise<boolean | void>>(Promise.resolve());
   const pendingSaves = useRef(0);
   const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     lessonRepository
       .list()
-      .then(setLessons)
+      .then(({ lessons, classes, importedBrowserLessonIds }) => {
+        setLessons(lessons);
+        setClasses(classes);
+        if (!student) {
+          try {
+            importedIds.current = new Set(importedBrowserLessonIds);
+            setImportCount(browserLessons(importedIds.current).length);
+          } catch {
+            setErrors(["Browser lessons could not be read for import."]);
+          }
+        }
+      })
       .catch(() =>
-        setErrors([
-          "Saved lessons could not be read. Check browser storage access.",
-        ]),
+        setErrors(["Could not load lessons. Please refresh to try again."]),
       )
       .finally(() => setReady(true));
-  }, []);
+  }, [student]);
+  async function importLessons() {
+    setImporting(true);
+    setErrors([]);
+    try {
+      const previous = browserLessons(importedIds.current);
+      for (const [index, draft] of previous.entries()) {
+        const created = await lessonRepository.importBrowserLesson(draft);
+        setLessons((all) => [
+          created,
+          ...all.filter(({ id }) => id !== created.id),
+        ]);
+        importedIds.current.add(draft.id);
+        setImportCount(previous.length - index - 1);
+      }
+    } catch (error) {
+      setErrors([
+        error instanceof Error
+          ? error.message
+          : "Could not import browser lessons.",
+      ]);
+    } finally {
+      setImporting(false);
+    }
+  }
   function update(patch: Partial<Lesson>) {
     setLesson((current) => {
       if (!current) return current;
@@ -57,7 +100,7 @@ export default function LessonWorkspace() {
     setMessage("Unsaved changes");
     setErrors([]);
   }
-  function save(value: Lesson) {
+  function save(value: Lesson, preserveErrors = false) {
     const normalized = orderedLesson(value);
     pendingSaves.current += 1;
     setSaving(true);
@@ -65,7 +108,12 @@ export default function LessonWorkspace() {
       .catch(() => {})
       .then(async () => {
         try {
-          const result = await lessonRepository.save(normalized);
+          // Only use revisions returned for writes made by this editor.
+          const result = await lessonRepository.save({
+            ...normalized,
+            revision: savedRevision.current,
+          });
+          savedRevision.current = result.revision;
           saved.current = JSON.stringify(value);
           setLessons((all) => [
             result,
@@ -78,11 +126,15 @@ export default function LessonWorkspace() {
                 ? "Lesson published"
                 : "All changes saved",
           );
+          return true;
         } catch (e) {
-          setErrors([
-            e instanceof Error ? e.message : "Save failed. Try again.",
-          ]);
+          const error =
+            e instanceof Error ? e.message : "Save failed. Try again.";
+          setErrors((previous) =>
+            preserveErrors ? [...new Set([...previous, error])] : [error],
+          );
           setMessage("Unable to save");
+          return false;
         } finally {
           pendingSaves.current -= 1;
           setSaving(pendingSaves.current > 0);
@@ -108,21 +160,49 @@ export default function LessonWorkspace() {
   }, []);
   function open(value: Lesson) {
     saved.current = JSON.stringify(value);
+    savedRevision.current = value.revision;
     latest.current = value;
     setLesson(value);
     setTab(0);
     setErrors([]);
     setMessage("All changes saved");
   }
-  function create() {
-    const value = blankLesson();
-    open(value);
-    saved.current = "";
-    void save(value);
+  async function create() {
+    setCreating(true);
+    setErrors([]);
+    try {
+      const created = await lessonRepository.create(blankLesson());
+      setLessons((all) => [created, ...all]);
+      open(created);
+    } catch (error) {
+      setErrors([
+        error instanceof Error ? error.message : "Could not create lesson.",
+      ]);
+    } finally {
+      setCreating(false);
+    }
+  }
+  async function duplicate(id: number) {
+    setDuplicating(id);
+    setErrors([]);
+    try {
+      const draft = await lessonRepository.duplicate(id);
+      setLessons((all) => [draft, ...all]);
+      open(draft);
+    } catch (error) {
+      setErrors([
+        error instanceof Error ? error.message : "Could not duplicate lesson.",
+      ]);
+    } finally {
+      setDuplicating(null);
+    }
   }
   async function close() {
     if (lesson) {
-      await save(lesson);
+      await queue.current;
+      if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+      if (JSON.stringify(lesson) !== saved.current && !(await save(lesson)))
+        return;
       if (
         saved.current !== JSON.stringify(lesson) ||
         JSON.stringify(latest.current) !== JSON.stringify(lesson)
@@ -134,27 +214,56 @@ export default function LessonWorkspace() {
   }
   async function publish() {
     if (!lesson) return;
-    const issues = validateLesson(lesson, true);
-    setErrors(issues);
-    if (issues.length) return;
+    if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
     const value: Lesson = { ...lesson, status: "PUBLISHED" };
-    latest.current = value;
-    setLesson(value);
-    await save(value);
-    if (
-      saved.current === JSON.stringify(value) &&
-      JSON.stringify(latest.current) === JSON.stringify(value)
-    ) {
+    if (!(await save(value))) {
+      if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+      const draft = latest.current;
+      if (
+        draft?.id === lesson.id &&
+        draft.status === "DRAFT" &&
+        JSON.stringify(draft) !== saved.current
+      ) {
+        autosaveTimer.current = setTimeout(() => {
+          if (
+            latest.current === draft &&
+            JSON.stringify(draft) !== saved.current
+          ) {
+            void save(draft, true);
+          }
+        }, 1200);
+      }
+      return;
+    }
+    if (latest.current === lesson) {
+      setMessage("Lesson published");
       setLesson(null);
       latest.current = null;
+    } else if (latest.current?.id === lesson.id) {
+      const published: Lesson = { ...latest.current, status: "PUBLISHED" };
+      latest.current = published;
+      setLesson(published);
     }
   }
-  const visibleLessons = selectLessons(lessons, {
-    search,
-    status: filter,
-    classId: classFilter,
-    sort,
-  });
+  const libraryBusy = creating || duplicating !== null || importing;
+  const visibleLessons = selectLessons(
+    lessons,
+    {
+      search,
+      status: filter,
+      classId: student ? "all" : classFilter,
+      sort: student && sort === "class" ? "newest" : sort,
+    },
+    classes,
+  );
+  const savedClassIds =
+    lessons.find(({ id }) => id === lesson?.id)?.classIds ?? [];
+  const assignableClasses = classes.filter(
+    ({ id, teacher_id }) =>
+      teacherId === undefined ||
+      teacherId === teacher_id ||
+      savedClassIds.includes(id),
+  );
   return (
     <main className={styles.workspace}>
       <section className="page-heading">
@@ -164,7 +273,9 @@ export default function LessonWorkspace() {
           <p>
             {lesson
               ? "Bring language to life, one lesson at a time."
-              : "Create meaningful lessons. Inspire your next little adventure."}
+              : student
+                ? "Explore the lessons assigned to your class."
+                : "Create meaningful lessons. Inspire your next little adventure."}
           </p>
         </div>
         <Image
@@ -180,21 +291,23 @@ export default function LessonWorkspace() {
       {!lesson ? (
         <>
           <div className="library-toolbar">
-            <div className="filters">
-              {["All lessons", "DRAFT", "PUBLISHED"].map((item) => (
-                <button
-                  key={item}
-                  className={filter === item ? "selected" : ""}
-                  onClick={() => setFilter(item)}
-                >
-                  {item === "All lessons"
-                    ? item
-                    : item === "DRAFT"
-                      ? "Draft"
-                      : "Published"}
-                </button>
-              ))}
-            </div>
+            {!student && (
+              <div className="filters">
+                {["All lessons", "DRAFT", "PUBLISHED"].map((item) => (
+                  <button
+                    key={item}
+                    className={filter === item ? "selected" : ""}
+                    onClick={() => setFilter(item)}
+                  >
+                    {item === "All lessons"
+                      ? item
+                      : item === "DRAFT"
+                        ? "Draft"
+                        : "Published"}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="display-actions">
               <button
                 aria-expanded={displayOptions}
@@ -203,9 +316,26 @@ export default function LessonWorkspace() {
               >
                 ☷ Sort & filter
               </button>
-              <button className="primary" onClick={create}>
-                ＋ Create lesson
-              </button>
+              {importCount > 0 && !student && (
+                <ConfirmButton
+                  disabled={!ready || libraryBusy}
+                  title="Import browser lessons"
+                  confirmLabel="Import drafts"
+                  description={`Import ${importCount} browser lessons as drafts? You can assign classes after importing.`}
+                  onConfirm={importLessons}
+                >
+                  {importing ? "Importing…" : "Import browser lessons"}
+                </ConfirmButton>
+              )}
+              {!student && (
+                <button
+                  className="primary"
+                  disabled={!ready || libraryBusy}
+                  onClick={create}
+                >
+                  ＋ Create lesson
+                </button>
+              )}
             </div>
           </div>
           {displayOptions && (
@@ -219,25 +349,27 @@ export default function LessonWorkspace() {
                   <option value="newest">Created: newest first</option>
                   <option value="oldest">Created: oldest first</option>
                   <option value="alphabetical">Title: A–Z</option>
-                  <option value="class">Class: A–Z</option>
+                  {!student && <option value="class">Class: A–Z</option>}
                   <option value="week">Week number</option>
                 </select>
               </label>
-              <label>
-                Assigned class
-                <select
-                  value={classFilter}
-                  onChange={(e) => setClassFilter(e.target.value)}
-                >
-                  <option value="all">All classes</option>
-                  <option value="unassigned">Unassigned</option>
-                  {classes.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              {!student && (
+                <label>
+                  Assigned class
+                  <select
+                    value={classFilter}
+                    onChange={(e) => setClassFilter(e.target.value)}
+                  >
+                    <option value="all">All classes</option>
+                    <option value="unassigned">Unassigned</option>
+                    {classes.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               <button
                 onClick={() => {
                   setSort("newest");
@@ -277,31 +409,52 @@ export default function LessonWorkspace() {
                     Week {l.week_number} · {l.vocabulary.length} words ·{" "}
                     {l.questions.length} questions
                   </small>
-                  <p className="class-summary">
-                    {l.classIds
-                      .map((id) => classes.find((c) => c.id === id)?.name)
-                      .join(", ") || "No classes assigned"}
-                  </p>
+                  {!student && (
+                    <p className="class-summary">
+                      {l.classIds
+                        .map((id) => classes.find((c) => c.id === id)?.name)
+                        .join(", ") || "No classes assigned"}
+                    </p>
+                  )}
                   <footer>
-                    <button onClick={() => open(l)}>Edit lesson →</button>
-                    <ConfirmButton
-                      className="text-danger"
-                      description={`Delete “${l.title || "Untitled lesson"}”?`}
-                      onConfirm={async () => {
-                        try {
-                          await lessonRepository.remove(l.id);
-                          setLessons((all) =>
-                            all.filter((item) => item.id !== l.id),
-                          );
-                        } catch {
-                          setErrors([
-                            "Could not delete lesson. Please try again.",
-                          ]);
-                        }
-                      }}
-                    >
-                      Delete
-                    </ConfirmButton>
+                    {student ? (
+                      <button onClick={() => setPreview(l)}>
+                        Open lesson →
+                      </button>
+                    ) : (
+                      <>
+                        <button disabled={libraryBusy} onClick={() => open(l)}>
+                          Edit lesson →
+                        </button>
+                        <button
+                          disabled={libraryBusy}
+                          onClick={() => void duplicate(l.id)}
+                        >
+                          Duplicate
+                        </button>
+                        <ConfirmButton
+                          disabled={libraryBusy}
+                          className="text-danger"
+                          description={`Delete “${l.title || "Untitled lesson"}”?`}
+                          onConfirm={async () => {
+                            try {
+                              await lessonRepository.remove(l.id);
+                              setLessons((all) =>
+                                all.filter((item) => item.id !== l.id),
+                              );
+                            } catch (error) {
+                              setErrors([
+                                error instanceof Error
+                                  ? error.message
+                                  : "Could not delete lesson. Please try again.",
+                              ]);
+                            }
+                          }}
+                        >
+                          Delete
+                        </ConfirmButton>
+                      </>
+                    )}
                   </footer>
                 </article>
               ))}
@@ -321,14 +474,22 @@ export default function LessonWorkspace() {
                     />
                   }
                   action={
-                    <button className="primary" onClick={create}>
-                      ＋ Create a lesson
-                    </button>
+                    !student && (
+                      <button
+                        className="primary"
+                        disabled={libraryBusy}
+                        onClick={create}
+                      >
+                        ＋ Create a lesson
+                      </button>
+                    )
                   }
                 >
                   {search
                     ? "Try another title or filter."
-                    : "Your lessons will live here. Let’s make the first one together."}
+                    : student
+                      ? "Published lessons assigned to your class will appear here."
+                      : "Your lessons will live here. Let’s make the first one together."}
                 </EmptyState>
               )}
             </div>
@@ -337,11 +498,13 @@ export default function LessonWorkspace() {
       ) : (
         <>
           <div className="editor-toolbar">
-            <button onClick={() => void close()}>← My lessons</button>
+            <button disabled={saving} onClick={() => void close()}>
+              ← My lessons
+            </button>
             <span role="status" aria-live="polite">
               {saving ? "Saving…" : message}
             </span>
-            <button onClick={() => setPreview(true)}>Preview lesson</button>
+            <button onClick={() => setPreview(lesson)}>Preview lesson</button>
             <ConfirmButton
               className="text-danger"
               description={`Delete “${lesson.title || "Untitled lesson"}”? This action cannot be undone.`}
@@ -353,8 +516,12 @@ export default function LessonWorkspace() {
                   setLessons((all) => all.filter((l) => l.id !== lesson.id));
                   setLesson(null);
                   latest.current = null;
-                } catch {
-                  setErrors(["Could not delete lesson. Please try again."]);
+                } catch (error) {
+                  setErrors([
+                    error instanceof Error
+                      ? error.message
+                      : "Could not delete lesson. Please try again.",
+                  ]);
                 }
               }}
             >
@@ -363,13 +530,15 @@ export default function LessonWorkspace() {
             <button disabled={saving} onClick={() => void close()}>
               {lesson.status === "PUBLISHED" ? "Save changes" : "Save draft"}
             </button>
-            <button
-              className="primary"
-              disabled={saving}
-              onClick={() => void publish()}
-            >
-              Publish lesson
-            </button>
+            {lesson.status === "DRAFT" && (
+              <button
+                className="primary"
+                disabled={saving}
+                onClick={() => void publish()}
+              >
+                Publish lesson
+              </button>
+            )}
           </div>
           <div className="editor-layout">
             <aside className="lesson-outline">
@@ -450,7 +619,7 @@ export default function LessonWorkspace() {
                       Choose the classes that will receive this lesson.
                     </p>
                     <div className="class-options">
-                      {classes.map((c) => (
+                      {assignableClasses.map((c) => (
                         <label
                           className={
                             "class-option " +
@@ -471,6 +640,9 @@ export default function LessonWorkspace() {
                           />
                           <span>
                             <strong>{c.name}</strong>
+                            {teacherId !== undefined &&
+                              c.teacher_id !== teacherId &&
+                              " (existing assignment)"}
                           </span>
                         </label>
                       ))}
@@ -515,7 +687,9 @@ export default function LessonWorkspace() {
                 <p>* Required to publish · Drafts save automatically</p>
                 <button
                   className="primary"
-                  onClick={() => (tab < 2 ? setTab(tab + 1) : setPreview(true))}
+                  onClick={() =>
+                    tab < 2 ? setTab(tab + 1) : setPreview(lesson)
+                  }
                 >
                   {tab < 2
                     ? "Next: " + tabs[tab + 1] + " →"
@@ -526,34 +700,35 @@ export default function LessonWorkspace() {
           </div>
         </>
       )}
-      {preview && lesson && (
+      {preview && (
         <Dialog
-          open={preview}
-          onClose={() => setPreview(false)}
+          open={true}
+          onClose={() => setPreview(null)}
           variant="content"
           labelledBy="preview-title"
         >
           <div className="preview-content">
             <button
               className="close-preview"
-              onClick={() => setPreview(false)}
-              aria-label="Close preview"
+              onClick={() => setPreview(null)}
+              aria-label={student ? "Close lesson" : "Close preview"}
             >
               ✕
             </button>
-            <p className="eyebrow">STUDENT PREVIEW</p>
-            <h2 id="preview-title">{lesson.title || "Untitled lesson"}</h2>
+            {!student && <p className="eyebrow">STUDENT PREVIEW</p>}
+            <h2 id="preview-title">{preview.title || "Untitled lesson"}</h2>
             <p>
-              Week {lesson.week_number} · Preview Mode — Student progress will
-              not be recorded
+              Week {preview.week_number}
+              {!student &&
+                " · Preview mode. Student progress is never recorded."}
             </p>
             <h3>Your adventure</h3>
             <p className="preserve-lines">
-              {lesson.student_instructions || "Instructions will appear here."}
+              {preview.student_instructions || "Instructions will appear here."}
             </p>
             <h3>New words</h3>
             <div className="preview-words">
-              {lesson.vocabulary.map((v) => (
+              {preview.vocabulary.map((v) => (
                 <div key={v.id}>
                   <strong>
                     {v.expressions
@@ -589,7 +764,7 @@ export default function LessonWorkspace() {
               ))}
             </div>
             <h3>Let’s practice</h3>
-            {lesson.questions.map((q, i) => (
+            {preview.questions.map((q, i) => (
               <div className="preview-question" key={q.id}>
                 <p className="eyebrow">
                   {q.question_type === "RECOGNITION"
@@ -616,8 +791,8 @@ export default function LessonWorkspace() {
                 )}
               </div>
             ))}
-            <button className="primary" onClick={() => setPreview(false)}>
-              Back to editing
+            <button className="primary" onClick={() => setPreview(null)}>
+              {student ? "Back to lessons" : "Back to editing"}
             </button>
           </div>
         </Dialog>

@@ -1,13 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import {
   getSessionSnapshot,
   logout,
-  parseSession,
+  refreshSession,
   subscribeToSession,
-} from "@/lib/mockAuth";
+} from "@/lib/client-session";
 import { usePathname, useRouter } from "next/navigation";
 import BrandLogo from "./BrandLogo";
 import styles from "./Header.module.css";
@@ -21,12 +21,16 @@ const navigation = [
 export default function Header() {
   const pathname = usePathname();
   const router = useRouter();
-  const raw = useSyncExternalStore(
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState(false);
+  const session = useSyncExternalStore(
     subscribeToSession,
     getSessionSnapshot,
     () => null,
   );
-  const session = useMemo(() => parseSession(raw), [raw]);
+  useEffect(() => {
+    void refreshSession().catch(() => {});
+  }, [pathname]);
 
   return (
     <header className={styles.supportHeader}>
@@ -61,13 +65,25 @@ export default function Header() {
         {session && (
           <button
             className={styles.logoutButton}
-            onClick={() => {
-              logout();
-              router.replace("/login");
+            disabled={loggingOut}
+            onClick={async () => {
+              setLoggingOut(true);
+              setLogoutError(false);
+              try {
+                await logout();
+                router.replace("/login");
+              } catch {
+                setLogoutError(true);
+              } finally {
+                setLoggingOut(false);
+              }
             }}
           >
             Log out
           </button>
+        )}
+        {session && logoutError && (
+          <span role="alert">Could not log out. Please try again.</span>
         )}
       </nav>
     </header>

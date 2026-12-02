@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { login } from "@/lib/mockAuth";
+import { login } from "@/lib/client-session";
 import AuthLayout from "@/components/auth/AuthLayout";
 import auth from "@/components/auth/AuthLayout.module.css";
 import Alert from "@/components/ui/Alert";
@@ -22,12 +22,12 @@ export default function LoginPage() {
   const usernameInput = useRef<HTMLInputElement>(null);
   const submitted = useRef(false);
 
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitted.current) return;
     submitted.current = true;
     try {
-      const session = login(username, password);
+      const session = await login(username, password);
       if (!session) {
         setError({
           title: "Invalid username or password.",
@@ -43,8 +43,7 @@ export default function LoginPage() {
     } catch {
       setError({
         title: "We couldn’t log you in.",
-        detail:
-          "Please try again. Your browser must allow site storage to sign in.",
+        detail: "Please try again in a moment.",
       });
       submitted.current = false;
     }

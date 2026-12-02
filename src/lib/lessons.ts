@@ -55,6 +55,7 @@ export type Lesson = {
   status: "DRAFT" | "PUBLISHED";
   created_at: string;
   updated_at: string;
+  revision?: number;
 };
 export const blankLesson = (): Lesson => {
   const now = new Date().toISOString();
@@ -111,6 +112,7 @@ export function validateLesson(
   lesson: Lesson,
   publish: boolean,
   actor: Actor = demoTeacher,
+  permitted = classesFor(actor),
 ): string[] {
   const errors: string[] = [];
   if (
@@ -118,7 +120,6 @@ export function validateLesson(
     (actor.role === "TEACHER" && lesson.creator_id !== actor.id)
   )
     errors.push("You may only manage your own lessons.");
-  const permitted = classesFor(actor);
   if (lesson.classIds.some((id) => !permitted.some((c) => c.id === id)))
     errors.push("You may only assign lessons to your own classes.");
   if (!Number.isInteger(lesson.week_number) || lesson.week_number < 1)
