@@ -125,3 +125,7 @@ erDiagram
     LESSON_ATTEMPTS ||--o{ QUESTION_RESPONSES : "saves student answer"
     QUESTIONS ||--o{ QUESTION_RESPONSES : "receives student answer"
 ```
+
+The lesson editor stores optional `editor_key` values on vocabulary concepts and
+questions. These keys are unique within a lesson and let autosaves keep database
+IDs stable through reordering. Database foreign keys use the integer primary keys.

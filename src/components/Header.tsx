@@ -1,13 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import {
   getSessionSnapshot,
   logout,
-  parseSession,
+  refreshSession,
   subscribeToSession,
-} from "@/lib/mockAuth";
+} from "@/lib/client-session";
 import { usePathname, useRouter } from "next/navigation";
 import BrandLogo from "./BrandLogo";
 import styles from "./Header.module.css";
@@ -21,12 +21,14 @@ const navigation = [
 export default function Header() {
   const pathname = usePathname();
   const router = useRouter();
-  const raw = useSyncExternalStore(
+  const session = useSyncExternalStore(
     subscribeToSession,
     getSessionSnapshot,
     () => null,
   );
-  const session = useMemo(() => parseSession(raw), [raw]);
+  useEffect(() => {
+    void refreshSession().catch(() => {});
+  }, [pathname]);
 
   return (
     <header className={styles.supportHeader}>
@@ -61,8 +63,8 @@ export default function Header() {
         {session && (
           <button
             className={styles.logoutButton}
-            onClick={() => {
-              logout();
+            onClick={async () => {
+              await logout();
               router.replace("/login");
             }}
           >

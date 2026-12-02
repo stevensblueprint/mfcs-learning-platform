@@ -10,10 +10,11 @@ export function selectLessons(
     classId: string;
     sort: LessonSort;
   },
+  lessonClasses = classes,
 ): Lesson[] {
   const className = (lesson: Lesson) =>
     lesson.classIds
-      .map((id) => classes.find((c) => c.id === id)?.name ?? "")
+      .map((id) => lessonClasses.find((c) => c.id === id)?.name ?? "")
       .sort()
       .join(", ") || "\uffff";
   return lessons
